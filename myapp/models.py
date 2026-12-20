@@ -37,6 +37,7 @@ class AlertEvent(models.Model):
     tank = models.ForeignKey(Tank, on_delete=models.CASCADE, related_name="alerts")
     kind = models.CharField(max_length=10, choices=KINDS)
     litres = models.FloatField(null=True, blank=True)
+    level_litres = models.FloatField(null=True, blank=True)
     message = models.CharField(max_length=200)
     created_at = models.DateTimeField(default=timezone.now)
 
