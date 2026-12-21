@@ -8,6 +8,9 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 from .models import Tank, Reading, RawRequest, AlertEvent
 from .utils import litres
+import hmac, json
+from datetime import timedelta
+from math import isfinite
 
 DROP_L = 200           # litres lost that raise a theft alert
 REFILL_L = 1000        # litres gained that count as a refill
@@ -38,7 +41,11 @@ def ingest(request):
     prev = tank.readings.first()
     Reading.objects.create(tank=tank, fuel_height_mm=h, litres=cur,
                            battery=str(data.get("battery", "")), raw=data)
-
+    
+        # If this tank was marked offline, announce that it is back.
+    state = tank.alerts.filter(kind__in=["offline", "online"]).first()
+    if state and state.kind == "offline":
+        AlertEvent.objects.create(tank=tank, kind="online", message="Sensor back online")
     last_drop = tank.alerts.filter(kind="drop", created_at__gte=now - WINDOW).first()
 
     # Spike filter: level came straight back, so the earlier drop was a glitch.

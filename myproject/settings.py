@@ -153,3 +153,4 @@ DATABASES = {"default": dj_database_url.config(
 STATIC_ROOT = BASE_DIR / "staticfiles"
 MIDDLEWARE.insert(2, "whitenoise.middleware.WhiteNoiseMiddleware")
 CSRF_TRUSTED_ORIGINS = [o for o in os.environ.get("CSRF_TRUSTED_ORIGINS", "").split(",") if o]
+OFFLINE_MINUTES = int(os.environ.get("OFFLINE_MINUTES", "25"))

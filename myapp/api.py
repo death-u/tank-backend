@@ -6,8 +6,9 @@ from django.utils import timezone
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 from .models import Tank, Reading, AlertEvent, FuelRequest
+from django.conf import settings
 
-OFFLINE_AFTER = timedelta(hours=2)
+OFFLINE_AFTER = timedelta(minutes=settings.OFFLINE_MINUTES)
 
 def role_of(user):
     if user.is_superuser:
