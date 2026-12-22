@@ -6,6 +6,9 @@ from myapp.views import ingest
 
 urlpatterns = [
     path("admin/", admin.site.urls),
+    path("api/jjy/report", ingest),
+    path("api/jjy/report/", ingest),
+    path("api/ingest", ingest),
     path("api/ingest/", ingest),
     path("api/auth/login/", TokenObtainPairView.as_view()),
     path("api/auth/refresh/", TokenRefreshView.as_view()),

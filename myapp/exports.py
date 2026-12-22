@@ -48,6 +48,11 @@ KIND_LABELS = {
     "refill": "Refill",
     "offline": "Sensor offline",
     "online": "Back online",
+    "tamper": "Cover opened",
+    "battery": "Low battery",
+    "solar": "Solar not charging",
+    "signal": "Weak signal",
+    "sensor_error": "Sensor error",
 }
 TEXT_COLS = ("Tank", "Message", "Reason", "Note")
 CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
@@ -61,7 +66,7 @@ COL_WIDTHS_XLSX = {
     "Avg": 11,
     "Min": 11,
     "Max": 11,
-    "Type": 16,
+    "Type": 18,
     "Message": 42,
     "Requested By": 18,
     "Reason": 36,
@@ -78,7 +83,7 @@ COL_WEIGHTS_PDF = {
     "Avg": 0.9,
     "Min": 0.9,
     "Max": 0.9,
-    "Type": 1.2,
+    "Type": 1.3,
     "Message": 3.0,
     "Requested By": 1.2,
     "Reason": 2.4,
@@ -93,14 +98,12 @@ def lagos(dt):
 
 
 def clean_text(v):
-    """Strip characters that Office/XML files cannot contain."""
     if not isinstance(v, str):
         return v
     return CONTROL_RE.sub("", v)
 
 
 def clean_xlsx(v):
-    """Strip bad control characters and block spreadsheet formula injection."""
     v = clean_text(v)
     if isinstance(v, str) and (
         v[:1] in ("=", "+", "-", "@", "\t", "\r")
@@ -136,7 +139,11 @@ def collect(
         rows, total = [], 0
         for t in tanks_qs:
             qs = Reading.objects.filter(
-                tank=t, recorded_at__gte=start, recorded_at__lt=end
+                tank=t,
+                status="valid",
+                litres__isnull=False,
+                recorded_at__gte=start,
+                recorded_at__lt=end,
             )
             if res == "raw":
                 total += qs.count()
@@ -145,11 +152,7 @@ def collect(
                 for when, l in qs.order_by("recorded_at", "id").values_list(
                     "recorded_at", "litres"
                 ):
-                    pct = (
-                        round(l / t.capacity_litres * 100, 1)
-                        if t.capacity_litres
-                        else 0.0
-                    )
+                    pct = round(l / t.capacity_litres * 100, 1) if t.capacity_litres else 0.0
                     rows.append([t.name, lagos(when), round(l), pct])
             else:
                 trunc = TruncHour if res == "hourly" else TruncDay
@@ -171,7 +174,12 @@ def collect(
                 if agg_rows:
                     last_ts_list = [x["last_ts"] for x in agg_rows]
                     for ts, val in (
-                        Reading.objects.filter(tank=t, recorded_at__in=last_ts_list)
+                        Reading.objects.filter(
+                            tank=t,
+                            status="valid",
+                            litres__isnull=False,
+                            recorded_at__in=last_ts_list,
+                        )
                         .order_by("recorded_at", "id")
                         .values_list("recorded_at", "litres")
                     ):
@@ -182,21 +190,9 @@ def collect(
                     last_val = round(last_by_ts.get(x["last_ts"], x["avg_l"]))
                     shown = last_val if agg_mode == "last" else avg_val
                     label = lagos(x["b"]) if res == "hourly" else lagos(x["b"])[:10]
-                    pct = (
-                        round(shown / t.capacity_litres * 100, 1)
-                        if t.capacity_litres
-                        else 0.0
-                    )
+                    pct = round(shown / t.capacity_litres * 100, 1) if t.capacity_litres else 0.0
                     rows.append(
-                        [
-                            t.name,
-                            label,
-                            shown,
-                            pct,
-                            avg_val,
-                            round(x["mn"]),
-                            round(x["mx"]),
-                        ]
+                        [t.name, label, shown, pct, avg_val, round(x["mn"]), round(x["mx"])]
                     )
         return headers, rows
 
@@ -517,8 +513,7 @@ def export_data(request):
     if res:
         details.append(f"Resolution: {res}")
         if res != "raw":
-            mode_label = "closing" if agg_mode == "last" else "average"
-            details.append(f"Litres: {mode_label}")
+            details.append(f"Litres: {'closing' if agg_mode == 'last' else 'average'}")
     details.append(f"Generated: {lagos(now)}")
     details.append(f"Rows: {len(rows)}")
     meta_lines.append("  |  ".join(details))
