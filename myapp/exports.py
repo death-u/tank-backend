@@ -3,7 +3,7 @@ from datetime import timedelta
 from io import BytesIO
 from xml.sax.saxutils import escape
 
-from django.db.models import Avg
+from django.db.models import Avg, Max, Min
 from django.db.models.functions import TruncDay, TruncHour
 from django.http import HttpResponse
 from django.utils import timezone
@@ -54,10 +54,13 @@ CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 COL_WIDTHS_XLSX = {
     "ID": 8,
-    "Tank": 22,
+    "Tank": 16,
     "Time (Lagos)": 19,
-    "Litres": 12,
+    "Litres": 11,
     "% full": 10,
+    "Avg": 11,
+    "Min": 11,
+    "Max": 11,
     "Type": 16,
     "Message": 42,
     "Requested By": 18,
@@ -68,10 +71,13 @@ COL_WIDTHS_XLSX = {
 }
 COL_WEIGHTS_PDF = {
     "ID": 0.6,
-    "Tank": 1.6,
+    "Tank": 1.3,
     "Time (Lagos)": 1.5,
     "Litres": 0.9,
     "% full": 0.8,
+    "Avg": 0.9,
+    "Min": 0.9,
+    "Max": 0.9,
     "Type": 1.2,
     "Message": 3.0,
     "Requested By": 1.2,
@@ -110,9 +116,23 @@ def too_many(n):
     )
 
 
-def collect(kind, tanks_qs, start, end, res, limit, alert_kind=None, req_status=None):
+def collect(
+    kind,
+    tanks_qs,
+    start,
+    end,
+    res,
+    limit,
+    agg_mode="last",
+    alert_kind=None,
+    req_status=None,
+):
     if kind == "readings":
-        headers = ["Tank", "Time (Lagos)", "Litres", "% full"]
+        if res == "raw":
+            headers = ["Tank", "Time (Lagos)", "Litres", "% full"]
+        else:
+            headers = ["Tank", "Time (Lagos)", "Litres", "% full", "Avg", "Min", "Max"]
+
         rows, total = [], 0
         for t in tanks_qs:
             qs = Reading.objects.filter(
@@ -122,29 +142,62 @@ def collect(kind, tanks_qs, start, end, res, limit, alert_kind=None, req_status=
                 total += qs.count()
                 if total > limit:
                     raise too_many(total)
-                for when, l in qs.order_by("recorded_at").values_list(
+                for when, l in qs.order_by("recorded_at", "id").values_list(
                     "recorded_at", "litres"
                 ):
-                    pct = round(l / t.capacity_litres * 100, 1) if t.capacity_litres else 0.0
-                    rows.append([t.name, lagos(when), round(l), pct])
-            else:
-                trunc = TruncHour if res == "hourly" else TruncDay
-                agg = (
-                    qs.annotate(b=trunc("recorded_at", tzinfo=LAGOS))
-                    .values("b")
-                    .annotate(l=Avg("litres"))
-                    .order_by("b")
-                )
-                for x in agg:
-                    if len(rows) >= limit:
-                        raise too_many(f">{limit}")
-                    label = lagos(x["b"]) if res == "hourly" else lagos(x["b"])[:10]
                     pct = (
-                        round(x["l"] / t.capacity_litres * 100, 1)
+                        round(l / t.capacity_litres * 100, 1)
                         if t.capacity_litres
                         else 0.0
                     )
-                    rows.append([t.name, label, round(x["l"]), pct])
+                    rows.append([t.name, lagos(when), round(l), pct])
+            else:
+                trunc = TruncHour if res == "hourly" else TruncDay
+                agg_rows = list(
+                    qs.annotate(b=trunc("recorded_at", tzinfo=LAGOS))
+                    .values("b")
+                    .annotate(
+                        avg_l=Avg("litres"),
+                        mn=Min("litres"),
+                        mx=Max("litres"),
+                        last_ts=Max("recorded_at"),
+                    )
+                    .order_by("b")
+                )
+                if len(rows) + len(agg_rows) > limit:
+                    raise too_many(len(rows) + len(agg_rows))
+
+                last_by_ts = {}
+                if agg_rows:
+                    last_ts_list = [x["last_ts"] for x in agg_rows]
+                    for ts, val in (
+                        Reading.objects.filter(tank=t, recorded_at__in=last_ts_list)
+                        .order_by("recorded_at", "id")
+                        .values_list("recorded_at", "litres")
+                    ):
+                        last_by_ts[ts] = val
+
+                for x in agg_rows:
+                    avg_val = round(x["avg_l"])
+                    last_val = round(last_by_ts.get(x["last_ts"], x["avg_l"]))
+                    shown = last_val if agg_mode == "last" else avg_val
+                    label = lagos(x["b"]) if res == "hourly" else lagos(x["b"])[:10]
+                    pct = (
+                        round(shown / t.capacity_litres * 100, 1)
+                        if t.capacity_litres
+                        else 0.0
+                    )
+                    rows.append(
+                        [
+                            t.name,
+                            label,
+                            shown,
+                            pct,
+                            avg_val,
+                            round(x["mn"]),
+                            round(x["mx"]),
+                        ]
+                    )
         return headers, rows
 
     if kind == "alerts":
@@ -154,7 +207,7 @@ def collect(kind, tanks_qs, start, end, res, limit, alert_kind=None, req_status=
                 tank__in=tanks_qs, created_at__gte=start, created_at__lt=end
             )
             .select_related("tank")
-            .order_by("created_at")
+            .order_by("created_at", "id")
         )
         if alert_kind:
             qs = qs.filter(kind=alert_kind)
@@ -190,7 +243,7 @@ def collect(kind, tanks_qs, start, end, res, limit, alert_kind=None, req_status=
                 tank__in=tanks_qs, created_at__gte=start, created_at__lt=end
             )
             .select_related("tank", "requested_by", "decided_by")
-            .order_by("created_at")
+            .order_by("created_at", "id")
         )
         if req_status:
             qs = qs.filter(status=req_status)
@@ -216,10 +269,10 @@ def collect(kind, tanks_qs, start, end, res, limit, alert_kind=None, req_status=
     raise ValueError("type must be readings, alerts or requests")
 
 
-def build_xlsx(title, subtitle, headers, rows):
+def build_xlsx(title, meta_lines, headers, rows):
     wb = Workbook(write_only=True)
     ws = wb.create_sheet(title=title[:31])
-    ws.freeze_panes = "A4"
+    ws.freeze_panes = f"A{len(meta_lines) + 3}"
 
     for idx, h in enumerate(headers, start=1):
         ws.column_dimensions[get_column_letter(idx)].width = COL_WIDTHS_XLSX.get(h, 16)
@@ -228,9 +281,10 @@ def build_xlsx(title, subtitle, headers, rows):
     title_cell.font = Font(bold=True, size=14, color="1B365D")
     ws.append([title_cell])
 
-    sub_cell = WriteOnlyCell(ws, value=clean_xlsx(subtitle))
-    sub_cell.font = Font(italic=True, size=10, color="555555")
-    ws.append([sub_cell])
+    for line in meta_lines:
+        sub_cell = WriteOnlyCell(ws, value=clean_xlsx(line))
+        sub_cell.font = Font(italic=True, size=10, color="555555")
+        ws.append([sub_cell])
 
     header_fill = PatternFill(
         start_color="1B365D", end_color="1B365D", fill_type="solid"
@@ -244,15 +298,25 @@ def build_xlsx(title, subtitle, headers, rows):
         header_cells.append(c)
     ws.append(header_cells)
 
+    pct_col = headers.index("% full") if "% full" in headers else None
     for row in rows:
-        ws.append([clean_xlsx(v) for v in row])
+        out_cells = []
+        for i, v in enumerate(row):
+            val = clean_xlsx(v)
+            if pct_col is not None and i == pct_col and isinstance(val, (int, float)):
+                c = WriteOnlyCell(ws, value=val)
+                c.number_format = "0.0"
+                out_cells.append(c)
+            else:
+                out_cells.append(val)
+        ws.append(out_cells)
 
     buf = BytesIO()
     wb.save(buf)
     return buf.getvalue()
 
 
-def build_pdf(title, subtitle, headers, rows):
+def build_pdf(title, meta_lines, headers, rows):
     buf = BytesIO()
     doc = SimpleDocTemplate(
         buf,
@@ -285,9 +349,10 @@ def build_pdf(title, subtitle, headers, rows):
         leading=10,
     )
 
+    subtitle = "<br/>".join(escape(clean_text(line)) for line in meta_lines)
     elements = [
         Paragraph(escape(clean_text(title)), title_style),
-        Paragraph(escape(clean_text(subtitle)), sub_style),
+        Paragraph(subtitle, sub_style),
     ]
 
     if not rows:
@@ -304,7 +369,10 @@ def build_pdf(title, subtitle, headers, rows):
         for row in rows:
             formatted = []
             for h, val in zip(headers, row):
-                txt = "" if val is None else str(clean_text(val))
+                if h == "% full" and isinstance(val, (int, float)):
+                    txt = f"{val:.1f}"
+                else:
+                    txt = "" if val is None else str(clean_text(val))
                 if h in TEXT_COLS:
                     formatted.append(Paragraph(escape(txt), cell_style))
                 else:
@@ -341,7 +409,7 @@ def build_pdf(title, subtitle, headers, rows):
     return buf.getvalue()
 
 
-def build_docx(title, subtitle, headers, rows):
+def build_docx(title, meta_lines, headers, rows):
     doc = Document()
     section = doc.sections[0]
     section.orientation = WD_ORIENT.LANDSCAPE
@@ -355,7 +423,7 @@ def build_docx(title, subtitle, headers, rows):
     for run in heading.runs:
         run.font.color.rgb = RGBColor(0x1B, 0x36, 0x5D)
 
-    sub = doc.add_paragraph(clean_text(subtitle))
+    sub = doc.add_paragraph(clean_text("\n".join(meta_lines)))
     for run in sub.runs:
         run.font.size = Pt(9)
         run.font.italic = True
@@ -375,8 +443,11 @@ def build_docx(title, subtitle, headers, rows):
 
         for row in rows:
             cells = table.add_row().cells
-            for i, val in enumerate(row):
-                txt = "" if val is None else str(clean_text(val))
+            for i, (h, val) in enumerate(zip(headers, row)):
+                if h == "% full" and isinstance(val, (int, float)):
+                    txt = f"{val:.1f}"
+                else:
+                    txt = "" if val is None else str(clean_text(val))
                 cells[i].text = ""
                 run = cells[i].paragraphs[0].add_run(txt)
                 run.font.size = Pt(8)
@@ -403,6 +474,9 @@ def export_data(request):
     try:
         start, end = get_window(request)
         res = pick_resolution(request, start, end) if kind == "readings" else None
+        agg_mode = (g.get("agg", "last") or "last").strip().lower()
+        if kind == "readings" and agg_mode not in ("last", "avg"):
+            raise ValueError("agg must be last or avg")
 
         tank_param = g.get("tank", "").strip()
         if tank_param and tank_param.lower() != "all":
@@ -428,6 +502,7 @@ def export_data(request):
             end,
             res,
             MAX_ROWS[fmt],
+            agg_mode=agg_mode,
             alert_kind=alert_kind,
             req_status=req_status,
         )
@@ -437,21 +512,23 @@ def export_data(request):
     now = timezone.now()
     display_end = end - timedelta(seconds=1)
     title = TITLES[kind]
-    parts = [
-        f"Period: {lagos(start)} to {lagos(display_end)} (Lagos)",
-        f"Generated: {lagos(now)}",
-        f"Rows: {len(rows)}",
-    ]
+    meta_lines = [f"Period: {lagos(start)} to {lagos(display_end)} (Lagos)"]
+    details = []
     if res:
-        parts.insert(1, f"Resolution: {res}")
-    subtitle = "  |  ".join(parts)
+        details.append(f"Resolution: {res}")
+        if res != "raw":
+            mode_label = "closing" if agg_mode == "last" else "average"
+            details.append(f"Litres: {mode_label}")
+    details.append(f"Generated: {lagos(now)}")
+    details.append(f"Rows: {len(rows)}")
+    meta_lines.append("  |  ".join(details))
 
     if fmt == "xlsx":
-        content = build_xlsx(title, subtitle, headers, rows)
+        content = build_xlsx(title, meta_lines, headers, rows)
     elif fmt == "pdf":
-        content = build_pdf(title, subtitle, headers, rows)
+        content = build_pdf(title, meta_lines, headers, rows)
     else:
-        content = build_docx(title, subtitle, headers, rows)
+        content = build_docx(title, meta_lines, headers, rows)
 
     stamp = timezone.localtime(now, LAGOS).strftime("%Y%m%d-%H%M")
     filename = f"tank-{kind}-{stamp}.{fmt}"
