@@ -1,15 +1,26 @@
-from datetime import timedelta
+from datetime import datetime, time, timedelta
+from zoneinfo import ZoneInfo
+from django.conf import settings
 from django.contrib.auth.models import User, Group
-from django.db.models import Avg
-from django.db.models.functions import TruncHour, TruncDay
+from django.db.models import Avg, Count, Max, Min
+from django.db.models.functions import TruncDay, TruncHour
 from django.utils import timezone
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 from .models import Tank, Reading, AlertEvent, FuelRequest
-from django.conf import settings
 
 OFFLINE_AFTER = timedelta(minutes=settings.OFFLINE_MINUTES)
+LAGOS = ZoneInfo("Africa/Lagos")
+PRESETS = {"1h": timedelta(hours=1), "6h": timedelta(hours=6),
+           "24h": timedelta(hours=24), "7d": timedelta(days=7),
+           "30d": timedelta(days=30), "90d": timedelta(days=90),
+           "1y": timedelta(days=365)}
+KINDS = ("drop", "refill", "offline", "online")
+STATUSES = ("pending", "approved", "rejected")
+MAX_POINTS = 2000
 
+
+# ---------- helpers ----------
 def role_of(user):
     if user.is_superuser:
         return "Admin"
@@ -19,6 +30,69 @@ def role_of(user):
 def is_staff_role(user):
     return role_of(user) in ("Admin", "Manager")
 
+def parse_day(s):
+    try:
+        return datetime.strptime(s, "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        raise ValueError(f"Bad date '{s}'. Use YYYY-MM-DD.")
+
+def day_start(d):
+    return datetime.combine(d, time.min, tzinfo=LAGOS)
+
+def to_int(g, name, default, lo, hi):
+    try:
+        v = int(g.get(name, default))
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be a number")
+    return max(lo, min(v, hi))
+
+def get_window(request):
+    """Returns (start, end) as aware datetimes. end is exclusive."""
+    g = request.GET
+    now = timezone.now()
+    if g.get("from") or g.get("to"):
+        if not g.get("from"):
+            raise ValueError("from is required when to is given")
+        d1 = parse_day(g["from"])
+        today = timezone.localtime(now, LAGOS).date()
+        d2 = parse_day(g["to"]) if g.get("to") else today
+        if d1 > d2:
+            raise ValueError("from must not be after to")
+        if d1 > today:
+            raise ValueError("from is in the future")
+        if (d2 - d1).days > 366:
+            raise ValueError("Range too long (maximum 366 days)")
+        start = day_start(d1)
+        end = min(day_start(d2 + timedelta(days=1)), now + timedelta(seconds=1))
+        return start, end
+    rng = g.get("range", "24h")
+    if rng not in PRESETS:
+        raise ValueError("range must be one of " + ", ".join(PRESETS))
+    return now - PRESETS[rng], now + timedelta(seconds=1)
+
+def pick_resolution(request, start, end):
+    res = request.GET.get("resolution", "auto") or "auto"
+    if res == "auto":
+        span = end - start
+        if span <= timedelta(days=2):
+            return "raw"
+        return "hourly" if span <= timedelta(days=31) else "daily"
+    if res not in ("raw", "hourly", "daily"):
+        raise ValueError("resolution must be raw, hourly or daily")
+    return res
+
+def apply_dates(qs, g, field):
+    if g.get("from"):
+        qs = qs.filter(**{f"{field}__gte": day_start(parse_day(g["from"]))})
+    if g.get("to"):
+        qs = qs.filter(**{f"{field}__lt": day_start(parse_day(g["to"]) + timedelta(days=1))})
+    return qs
+
+def bad(msg, status=400):
+    return Response({"error": msg}, status=status)
+
+
+# ---------- basic ----------
 @api_view(["GET"])
 def me(request):
     u = request.user
@@ -43,34 +117,86 @@ def tanks(request):
         pending = FuelRequest.objects.filter(status="pending").count()
     return Response({"tanks": out, "pending_requests": pending})
 
+
+# ---------- history and summary ----------
 @api_view(["GET"])
 def history(request, tank_id):
     if not is_staff_role(request.user):
-        return Response({"error": "forbidden"}, status=403)
-    rng = request.GET.get("range", "24h")
-    spans = {"24h": timedelta(hours=24), "7d": timedelta(days=7),
-             "30d": timedelta(days=30), "1y": timedelta(days=365)}
-    since = timezone.now() - spans.get(rng, spans["24h"])
-    qs = Reading.objects.filter(tank_id=tank_id, recorded_at__gte=since)
-    if rng == "24h":
-        data = [{"t": r.recorded_at, "litres": round(r.litres)}
-                for r in qs.order_by("recorded_at")]
+        return bad("forbidden", 403)
+    try:
+        start, end = get_window(request)
+        res = pick_resolution(request, start, end)
+    except ValueError as e:
+        return bad(str(e))
+    qs = Reading.objects.filter(tank_id=tank_id, recorded_at__gte=start, recorded_at__lt=end)
+    if res == "raw":
+        rows = list(qs.order_by("recorded_at").values_list("recorded_at", "litres"))
+        if len(rows) > MAX_POINTS:
+            step = -(-len(rows) // MAX_POINTS)
+            last = rows[-1]
+            rows = rows[::step]
+            if rows[-1] != last:
+                rows.append(last)
+        data = [{"t": t, "litres": round(l)} for t, l in rows]
     else:
-        trunc = TruncHour if rng == "7d" else TruncDay
-        rows = (qs.annotate(b=trunc("recorded_at")).values("b")
+        trunc = TruncHour if res == "hourly" else TruncDay
+        rows = (qs.annotate(b=trunc("recorded_at", tzinfo=LAGOS)).values("b")
                   .annotate(l=Avg("litres")).order_by("b"))
         data = [{"t": x["b"], "litres": round(x["l"])} for x in rows]
     return Response(data)
 
 @api_view(["GET"])
+def summary(request, tank_id):
+    if not is_staff_role(request.user):
+        return bad("forbidden", 403)
+    try:
+        start, end = get_window(request)
+    except ValueError as e:
+        return bad(str(e))
+    if not Tank.objects.filter(id=tank_id).exists():
+        return bad("tank not found", 404)
+    qs = Reading.objects.filter(tank_id=tank_id, recorded_at__gte=start, recorded_at__lt=end)
+    agg = qs.aggregate(mn=Min("litres"), mx=Max("litres"), av=Avg("litres"), n=Count("id"))
+    ordered = qs.order_by("recorded_at")
+    first, last = ordered.first(), ordered.last()
+    al = AlertEvent.objects.filter(tank_id=tank_id, created_at__gte=start, created_at__lt=end)
+    r = lambda v: None if v is None else round(v)
+    return Response({
+        "start_litres": r(first.litres) if first else None,
+        "end_litres": r(last.litres) if last else None,
+        "min_litres": r(agg["mn"]), "max_litres": r(agg["mx"]),
+        "avg_litres": r(agg["av"]), "readings_count": agg["n"],
+        "drops": al.filter(kind="drop").count(),
+        "refills": al.filter(kind="refill").count(),
+    })
+
+
+# ---------- alerts ----------
+@api_view(["GET"])
 def alerts(request):
     if not is_staff_role(request.user):
-        return Response({"error": "forbidden"}, status=403)
-    qs = AlertEvent.objects.select_related("tank")[:100]
+        return bad("forbidden", 403)
+    g = request.GET
+    qs = AlertEvent.objects.select_related("tank")
+    try:
+        if g.get("tank"):
+            qs = qs.filter(tank_id=to_int(g, "tank", 0, 0, 10**9))
+        kind = g.get("kind")
+        if kind:
+            if kind not in KINDS:
+                raise ValueError("kind must be one of " + ", ".join(KINDS))
+            qs = qs.filter(kind=kind)
+        qs = apply_dates(qs, g, "created_at")
+        limit = to_int(g, "limit", 100, 1, 500)
+        offset = to_int(g, "offset", 0, 0, 10**9)
+    except ValueError as e:
+        return bad(str(e))
     return Response([{"id": a.id, "tank": a.tank.name, "kind": a.kind,
                       "litres": a.litres, "message": a.message,
-                      "created_at": a.created_at} for a in qs])
+                      "created_at": a.created_at} for a in qs[offset:offset + limit]])
 
+
+# ---------- fuel requests ----------
 def req_json(r):
     return {"id": r.id, "tank": r.tank.name, "tank_id": r.tank_id,
             "litres": r.litres, "reason": r.reason, "status": r.status,
@@ -85,34 +211,44 @@ def fuel_requests(request):
             tank = Tank.objects.get(id=request.data["tank"], is_active=True)
             amount = float(request.data["litres"])
         except Exception:
-            return Response({"error": "tank and litres are required"}, status=400)
+            return bad("tank and litres are required")
         reason = str(request.data.get("reason", "")).strip()
         if not (amount > 0) or amount > tank.capacity_litres:
-            return Response({"error": "litres must be above 0 and within tank capacity"}, status=400)
+            return bad("litres must be above 0 and within tank capacity")
         if not reason or len(reason) > 200:
-            return Response({"error": "reason is required (max 200 characters)"}, status=400)
+            return bad("reason is required (max 200 characters)")
         r = FuelRequest.objects.create(
             tank=tank, requested_by=request.user, litres=amount, reason=reason)
         return Response(req_json(r), status=201)
+
+    g = request.GET
     qs = FuelRequest.objects.select_related("tank", "requested_by", "decided_by")
     if not is_staff_role(request.user):
         qs = qs.filter(requested_by=request.user)
-    status = request.GET.get("status")
-    if status:
-        qs = qs.filter(status=status)
+    try:
+        status = g.get("status")
+        if status:
+            if status not in STATUSES:
+                raise ValueError("status must be one of " + ", ".join(STATUSES))
+            qs = qs.filter(status=status)
+        if g.get("tank"):
+            qs = qs.filter(tank_id=to_int(g, "tank", 0, 0, 10**9))
+        qs = apply_dates(qs, g, "created_at")
+    except ValueError as e:
+        return bad(str(e))
     return Response([req_json(r) for r in qs])
 
 @api_view(["POST"])
 def decide(request, req_id):
     if not is_staff_role(request.user):
-        return Response({"error": "forbidden"}, status=403)
+        return bad("forbidden", 403)
     try:
         r = FuelRequest.objects.get(id=req_id, status="pending")
     except FuelRequest.DoesNotExist:
-        return Response({"error": "not found or already decided"}, status=404)
+        return bad("not found or already decided", 404)
     action = request.data.get("action")
     if action not in ("approve", "reject"):
-        return Response({"error": "action must be approve or reject"}, status=400)
+        return bad("action must be approve or reject")
     r.status = "approved" if action == "approve" else "rejected"
     r.decided_by = request.user
     r.decided_at = timezone.now()
@@ -120,19 +256,21 @@ def decide(request, req_id):
     r.save()
     return Response(req_json(r))
 
+
+# ---------- users ----------
 @api_view(["GET", "POST"])
 def users(request):
     if role_of(request.user) != "Admin":
-        return Response({"error": "forbidden"}, status=403)
+        return bad("forbidden", 403)
     if request.method == "POST":
         d = request.data
         role = d.get("role", "User")
         if role not in ("Admin", "Manager", "User"):
-            return Response({"error": "bad role"}, status=400)
+            return bad("bad role")
         if not d.get("username") or not d.get("password"):
-            return Response({"error": "username and password required"}, status=400)
+            return bad("username and password required")
         if User.objects.filter(username=d["username"]).exists():
-            return Response({"error": "username taken"}, status=400)
+            return bad("username taken")
         u = User.objects.create_user(d["username"], d.get("email", ""), d["password"])
         g, _ = Group.objects.get_or_create(name=role)
         u.groups.add(g)

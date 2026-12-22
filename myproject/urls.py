@@ -40,4 +40,5 @@ urlpatterns = [
     path("api/requests/", api.fuel_requests),
     path("api/requests/<int:req_id>/decide/", api.decide),
     path("api/users/", api.users),
+    path("api/tanks/<int:tank_id>/summary/", api.summary),
 ]
