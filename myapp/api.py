@@ -55,11 +55,11 @@ def get_window(request):
             raise ValueError("from is required when to is given")
         d1 = parse_day(g["from"])
         today = timezone.localtime(now, LAGOS).date()
+        if d1 > today:
+            raise ValueError("from is in the future")
         d2 = parse_day(g["to"]) if g.get("to") else today
         if d1 > d2:
             raise ValueError("from must not be after to")
-        if d1 > today:
-            raise ValueError("from is in the future")
         if (d2 - d1).days > 366:
             raise ValueError("Range too long (maximum 366 days)")
         start = day_start(d1)
@@ -80,6 +80,15 @@ def pick_resolution(request, start, end):
     if res not in ("raw", "hourly", "daily"):
         raise ValueError("resolution must be raw, hourly or daily")
     return res
+
+def downsample(rows):
+    if len(rows) > MAX_POINTS:
+        step = -(-len(rows) // MAX_POINTS)
+        last = rows[-1]
+        rows = rows[::step]
+        if rows[-1] != last:
+            rows.append(last)
+    return rows
 
 def apply_dates(qs, g, field):
     if g.get("from"):
@@ -126,23 +135,49 @@ def history(request, tank_id):
     try:
         start, end = get_window(request)
         res = pick_resolution(request, start, end)
+        agg_mode = (request.GET.get("agg", "last") or "last").lower()
+        if agg_mode not in ("last", "avg"):
+            raise ValueError("agg must be last or avg")
     except ValueError as e:
         return bad(str(e))
     qs = Reading.objects.filter(tank_id=tank_id, recorded_at__gte=start, recorded_at__lt=end)
     if res == "raw":
-        rows = list(qs.order_by("recorded_at").values_list("recorded_at", "litres"))
-        if len(rows) > MAX_POINTS:
-            step = -(-len(rows) // MAX_POINTS)
-            last = rows[-1]
-            rows = rows[::step]
-            if rows[-1] != last:
-                rows.append(last)
-        data = [{"t": t, "litres": round(l)} for t, l in rows]
-    else:
-        trunc = TruncHour if res == "hourly" else TruncDay
-        rows = (qs.annotate(b=trunc("recorded_at", tzinfo=LAGOS)).values("b")
-                  .annotate(l=Avg("litres")).order_by("b"))
-        data = [{"t": x["b"], "litres": round(x["l"])} for x in rows]
+        rows = downsample(list(qs.order_by("recorded_at", "id").values_list("recorded_at", "litres")))
+        return Response([{"t": t, "litres": round(l)} for t, l in rows])
+
+    trunc = TruncHour if res == "hourly" else TruncDay
+    rows = downsample(list(
+        qs.annotate(b=trunc("recorded_at", tzinfo=LAGOS))
+          .values("b")
+          .annotate(
+              avg_l=Avg("litres"),
+              mn=Min("litres"),
+              mx=Max("litres"),
+              last_ts=Max("recorded_at"),
+          )
+          .order_by("b")
+    ))
+    last_by_ts = {}
+    if rows:
+        last_ts_list = [x["last_ts"] for x in rows]
+        for ts, val in (
+            Reading.objects.filter(tank_id=tank_id, recorded_at__in=last_ts_list)
+            .order_by("recorded_at", "id")
+            .values_list("recorded_at", "litres")
+        ):
+            last_by_ts[ts] = val
+
+    data = []
+    for x in rows:
+        avg_val = round(x["avg_l"])
+        last_val = round(last_by_ts.get(x["last_ts"], x["avg_l"]))
+        data.append({
+            "t": x["b"],
+            "litres": last_val if agg_mode == "last" else avg_val,
+            "avg": avg_val,
+            "min": round(x["mn"]),
+            "max": round(x["mx"]),
+        })
     return Response(data)
 
 @api_view(["GET"])
@@ -157,7 +192,7 @@ def summary(request, tank_id):
         return bad("tank not found", 404)
     qs = Reading.objects.filter(tank_id=tank_id, recorded_at__gte=start, recorded_at__lt=end)
     agg = qs.aggregate(mn=Min("litres"), mx=Max("litres"), av=Avg("litres"), n=Count("id"))
-    ordered = qs.order_by("recorded_at")
+    ordered = qs.order_by("recorded_at", "id")
     first, last = ordered.first(), ordered.last()
     al = AlertEvent.objects.filter(tank_id=tank_id, created_at__gte=start, created_at__lt=end)
     r = lambda v: None if v is None else round(v)
