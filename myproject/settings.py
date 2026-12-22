@@ -10,7 +10,9 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/6.1/ref/settings/
 """
 
+import os
 from pathlib import Path
+import dj_database_url
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -125,7 +127,6 @@ MAILERS = {
         'BACKEND': 'django.core.mail.backends.console.EmailBackend',
     },
 }
-import os
 
 SECRET_KEY = os.environ.get("SECRET_KEY", SECRET_KEY)
 INSTALLED_APPS += ["rest_framework", "corsheaders", "myapp"]
@@ -140,17 +141,22 @@ REST_FRAMEWORK = {
         "rest_framework_simplejwt.authentication.JWTAuthentication",
     ],
     "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.IsAuthenticated"],
+    "URL_FORMAT_OVERRIDE": None,
 }
 
 SENSOR_TOKEN = os.environ.get("SENSOR_TOKEN", "test123")
-import dj_database_url
 
 DEBUG = os.environ.get("DEBUG", "1") == "1"
 ALLOWED_HOSTS = os.environ.get("ALLOWED_HOSTS", "*").split(",")
-DATABASES = {"default": dj_database_url.config(
-    default="sqlite:///db.sqlite3", conn_max_age=600)}
+DATABASES = {
+    "default": dj_database_url.config(
+        default="sqlite:///db.sqlite3", conn_max_age=600
+    )
+}
 
 STATIC_ROOT = BASE_DIR / "staticfiles"
 MIDDLEWARE.insert(2, "whitenoise.middleware.WhiteNoiseMiddleware")
-CSRF_TRUSTED_ORIGINS = [o for o in os.environ.get("CSRF_TRUSTED_ORIGINS", "").split(",") if o]
+CSRF_TRUSTED_ORIGINS = [
+    o for o in os.environ.get("CSRF_TRUSTED_ORIGINS", "").split(",") if o
+]
 OFFLINE_MINUTES = int(os.environ.get("OFFLINE_MINUTES", "25"))

@@ -12,6 +12,9 @@ gunicorn = "*"
 whitenoise = "*"
 dj-database-url = "*"
 psycopg = {extras = ["binary"], version = "*"}
+openpyxl = "*"
+python-docx = "*"
+reportlab = "*"
 
 [dev-packages]
 
