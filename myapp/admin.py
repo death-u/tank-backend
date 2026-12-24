@@ -1,5 +1,14 @@
 from django.contrib import admin
-from .models import AlertEvent, FuelRequest, RawRequest, Reading, Tank, TankCalibration
+from .models import (
+    AdminAuditLog,
+    AlertEvent,
+    FuelRequest,
+    RawRequest,
+    Reading,
+    Tank,
+    TankCalibration,
+    UserProfile,
+)
 
 
 @admin.register(Tank)
@@ -43,6 +52,19 @@ class AlertEventAdmin(admin.ModelAdmin):
 class TankCalibrationAdmin(admin.ModelAdmin):
     list_display = ("tank", "depth_m", "litres_actual", "created_at")
     list_filter = ("tank",)
+
+
+@admin.register(UserProfile)
+class UserProfileAdmin(admin.ModelAdmin):
+    list_display = ("user", "role", "phone", "token_version", "must_change_password", "deleted_at")
+    list_filter = ("role", "must_change_password")
+
+
+@admin.register(AdminAuditLog)
+class AdminAuditLogAdmin(admin.ModelAdmin):
+    list_display = ("created_at", "action", "actor", "target_user", "reason")
+    list_filter = ("action",)
+    readonly_fields = ("actor", "target_user", "action", "reason", "metadata", "created_at")
 
 
 admin.site.register(RawRequest)

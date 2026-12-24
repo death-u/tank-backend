@@ -11,6 +11,7 @@ https://docs.djangoproject.com/en/6.1/ref/settings/
 """
 
 import os
+from datetime import timedelta
 from pathlib import Path
 import dj_database_url
 
@@ -129,7 +130,12 @@ MAILERS = {
 }
 
 SECRET_KEY = os.environ.get("SECRET_KEY", SECRET_KEY)
-INSTALLED_APPS += ["rest_framework", "corsheaders", "myapp"]
+INSTALLED_APPS += [
+    "rest_framework",
+    "corsheaders",
+    "rest_framework_simplejwt.token_blacklist",
+    "myapp",
+]
 MIDDLEWARE.insert(0, "corsheaders.middleware.CorsMiddleware")
 
 TIME_ZONE = "Africa/Lagos"
@@ -138,10 +144,17 @@ CORS_ALLOW_ALL_ORIGINS = True
 
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": [
-        "rest_framework_simplejwt.authentication.JWTAuthentication",
+        "myapp.auth.VersionedJWTAuthentication",
     ],
     "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.IsAuthenticated"],
     "URL_FORMAT_OVERRIDE": None,
+}
+
+SIMPLE_JWT = {
+    "ACCESS_TOKEN_LIFETIME": timedelta(minutes=30),
+    "REFRESH_TOKEN_LIFETIME": timedelta(days=30),
+    "ROTATE_REFRESH_TOKENS": True,
+    "BLACKLIST_AFTER_ROTATION": True,
 }
 
 SENSOR_TOKEN = os.environ.get("SENSOR_TOKEN", "test123")

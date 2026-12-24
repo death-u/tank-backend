@@ -1,6 +1,8 @@
 from django.conf import settings
 from django.db import models
 from django.utils import timezone
+from django.db.models.signals import post_save
+from django.dispatch import receiver
 
 
 class Tank(models.Model):
@@ -133,3 +135,97 @@ class FuelRequest(models.Model):
 
     class Meta:
         ordering = ["-created_at"]
+
+
+class UserProfile(models.Model):
+    class Role(models.TextChoices):
+        OWNER = "owner", "Owner"
+        ADMIN = "admin", "Admin"
+        MANAGER = "manager", "Manager"
+        VIEWER = "viewer", "Viewer"
+
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="profile",
+    )
+    phone = models.CharField(max_length=32, blank=True, default="")
+    role = models.CharField(
+        max_length=20,
+        choices=Role.choices,
+        default=Role.VIEWER,
+    )
+    token_version = models.PositiveIntegerField(default=1)
+    must_change_password = models.BooleanField(default=False)
+
+    blocked_reason = models.CharField(max_length=255, blank=True, default="")
+    blocked_at = models.DateTimeField(null=True, blank=True)
+    blocked_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="blocked_profiles",
+    )
+
+    deleted_at = models.DateTimeField(null=True, blank=True)
+    deleted_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="deleted_profiles",
+    )
+
+    def __str__(self):
+        return f"{self.user} ({self.role})"
+
+
+class AdminAuditLog(models.Model):
+    class Action(models.TextChoices):
+        CREATE = "CREATE", "Create User"
+        UPDATE = "UPDATE", "Update User"
+        ROLE_CHANGE = "ROLE_CHANGE", "Change Role"
+        RESET_PASSWORD = "RESET_PASSWORD", "Reset Password"
+        SELF_PASSWORD_CHANGE = "SELF_PASSWORD_CHANGE", "Self Password Change"
+        BLOCK = "BLOCK", "Block User"
+        UNBLOCK = "UNBLOCK", "Unblock User"
+        DELETE = "DELETE", "Archive User"
+        REVOKE_SESSIONS = "REVOKE_SESSIONS", "Revoke Sessions"
+
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        on_delete=models.SET_NULL,
+        related_name="audit_actions_made",
+    )
+    target_user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="audit_actions_received",
+    )
+    action = models.CharField(max_length=30, choices=Action.choices)
+    reason = models.CharField(max_length=255, blank=True, default="")
+    metadata = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.action} on {self.target_user} by {self.actor}"
+
+
+def get_or_create_profile(user):
+    default_role = UserProfile.Role.OWNER if user.is_superuser else UserProfile.Role.VIEWER
+    profile, _ = UserProfile.objects.get_or_create(
+        user=user,
+        defaults={"role": default_role},
+    )
+    return profile
+
+
+@receiver(post_save, sender=settings.AUTH_USER_MODEL)
+def ensure_user_profile(sender, instance, created, **kwargs):
+    if created:
+        get_or_create_profile(instance)

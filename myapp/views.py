@@ -1,9 +1,10 @@
 import hmac
 import json
 import os
+import re
 from datetime import datetime, timedelta
 from math import isfinite
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django.conf import settings
 from django.db.models import Sum
@@ -20,14 +21,41 @@ REFILL_L = 50.0
 EVENT_WINDOW = timedelta(minutes=10)
 CONFIRM_SLACK = timedelta(minutes=12)  # tolerance for 5-min packet jitter
 ALERT_COOLDOWN = timedelta(hours=6)
+FUTURE_CLOCK_SLACK = timedelta(minutes=30)
+MAX_RAW_BODY = 4096
 DISPENSE_WINDOW = timedelta(hours=int(os.environ.get("DISPENSE_WINDOW_HOURS", "12")))
 RADAR_ERRORS = {"nosetupheight", "outrange", "inblindzone", "lackenergy"}
 LAGOS = ZoneInfo("Africa/Lagos")
-SENSOR_TZ = ZoneInfo(os.environ.get("SENSOR_TZ", "Africa/Lagos"))
+
+
+def _load_tz(name, fallback=LAGOS):
+    cleaned = (name or "").strip()
+    if not cleaned:
+        return fallback
+    try:
+        return ZoneInfo(cleaned)
+    except ZoneInfoNotFoundError:
+        return fallback
+
+
+SENSOR_TZ = _load_tz(os.environ.get("SENSOR_TZ", "Africa/Lagos"), fallback=LAGOS)
+
+TANK_TELEMETRY_FIELDS = [
+    "last_seen_at",
+    "last_battery_pct",
+    "last_battery_v",
+    "is_charging",
+    "last_solar_v",
+    "last_charge_a",
+    "last_signal_pct",
+    "last_signal_csq",
+    "is_wet",
+    "sensor_error",
+]
 
 
 def parse_float(val, default=None):
-    if val is None or str(val).strip() == "":
+    if val is None or isinstance(val, bool) or str(val).strip() == "":
         return default
     try:
         n = float(val)
@@ -41,24 +69,30 @@ def parse_int(val, default=None):
     return int(round(n)) if n is not None else default
 
 
-def parse_sensor_time(val):
+def parse_sensor_time(val, fallback=None):
+    now = fallback or timezone.now()
     if not val:
-        return timezone.now()
-    s = str(val).strip().replace(".", "-")
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
-        try:
-            return datetime.strptime(s, fmt).replace(tzinfo=SENSOR_TZ)
-        except ValueError:
-            continue
-    return timezone.now()
+        return now
+    s = str(val).strip()
+    # Normalize dotted dates (YYYY.MM.DD) without touching fractional seconds
+    s = re.sub(r"^(\d{4})\.(\d{2})\.(\d{2})", r"\1-\2-\3", s)
+    if s.endswith("Z"):
+        s = f"{s[:-1]}+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=SENSOR_TZ)
+        return dt
+    except ValueError:
+        return now
 
 
 def ok_resp(**extra):
     return JsonResponse({"ok": True, **extra}, status=200)
 
 
-def alert_once(tank, kind, message, when, cooldown=ALERT_COOLDOWN):
-    prefix = message.split(":")[0]
+def alert_once(tank, kind, message, when, cooldown=ALERT_COOLDOWN, match_prefix=None):
+    prefix = match_prefix if match_prefix is not None else message.split(":")[0]
     recent = tank.alerts.filter(
         kind=kind,
         message__startswith=prefix,
@@ -86,14 +120,18 @@ def has_active_dispense(tank, when, lost_l):
 @csrf_exempt
 @require_POST
 def ingest(request):
-    RawRequest.objects.create(body=request.body.decode(errors="replace"))
+    raw_text = request.body.decode(errors="replace")
+    RawRequest.objects.create(body=raw_text[:MAX_RAW_BODY])
 
+    expected_token = getattr(settings, "SENSOR_TOKEN", "") or ""
     token = request.GET.get("token", "")
-    if not hmac.compare_digest(token.encode(), settings.SENSOR_TOKEN.encode()):
+    if not expected_token or not hmac.compare_digest(
+        token.encode(), expected_token.encode()
+    ):
         return JsonResponse({"ok": False, "error": "unauthorized"}, status=401)
 
     try:
-        data = json.loads(request.body)
+        data = json.loads(raw_text)
         if not isinstance(data, dict):
             return ok_resp(ignored=True, reason="json must be object")
         uid = str(data.get("uid", "")).strip()
@@ -106,21 +144,37 @@ def ingest(request):
         return ok_resp(ignored=True, reason="bad json")
 
     now = timezone.now()
-    measured_at = parse_sensor_time(data.get("time"))
+    measured_at = parse_sensor_time(data.get("time"), fallback=now)
+    clock_clamped = False
+    if measured_at > now + FUTURE_CLOCK_SLACK:
+        measured_at = now
+        clock_clamped = True
+
+    def respond(**extra):
+        if clock_clamped:
+            extra["time_clamped"] = True
+        return ok_resp(**extra)
 
     rd_raw = str(data.get("rdWater", "") or "").strip()
     air_gap_m = parse_float(data.get("airHeight"))
+    sh_m = parse_float(data.get("sh"))
     battery_pct = parse_int(data.get("battery"))
     battery_v = parse_float(data.get("braw"))
     charge_raw = str(data.get("charge", "") or "").strip().lower()
     is_charging = charge_raw == "charging"
-    solar_v = parse_float(data.get("solar"), default=0.0)
+    solar_parsed = parse_float(data.get("solar"))
+    has_solar = solar_parsed is not None
+    solar_v = solar_parsed if has_solar else 0.0
     charge_a = parse_float(data.get("chargeC"), default=0.0)
     signal_pct = parse_int(data.get("signal"))
     signal_csq = str(data.get("sraw", "") or "").strip()[:20]
     rr = str(data.get("rr", "") or "").strip()[:20]
     is_wet = str(data.get("sj", "0") or "0").strip() == "1"
-    battery_str = str(battery_pct) if battery_pct is not None else str(data.get("battery", ""))[:20]
+    battery_str = (
+        str(battery_pct)
+        if battery_pct is not None
+        else str(data.get("battery", ""))[:20]
+    )
 
     # Mark tank alive using server arrival time so clock drift won't cause false offline
     tank.last_seen_at = now
@@ -137,7 +191,10 @@ def ingest(request):
     state = tank.alerts.filter(kind__in=["offline", "online"]).first()
     if state and state.kind == "offline":
         AlertEvent.objects.create(
-            tank=tank, kind="online", message="Sensor back online", created_at=measured_at
+            tank=tank,
+            kind="online",
+            message="Sensor back online",
+            created_at=measured_at,
         )
 
     # Device health / tamper alerts
@@ -151,16 +208,23 @@ def ingest(request):
 
     if battery_pct is not None:
         if battery_pct < 10:
-            alert_once(tank, "battery", f"Critical low battery: {battery_pct}%", measured_at)
+            alert_once(
+                tank, "battery", f"Critical low battery: {battery_pct}%", measured_at
+            )
         elif battery_pct < 20:
-            alert_once(tank, "battery", f"Low battery warning: {battery_pct}%", measured_at)
+            alert_once(
+                tank, "battery", f"Low battery warning: {battery_pct}%", measured_at
+            )
 
     if battery_v is not None and battery_v < 3.6:
-        alert_once(tank, "battery", f"Low battery voltage: {battery_v:.2f}V", measured_at)
+        alert_once(
+            tank, "battery", f"Low battery voltage: {battery_v:.2f}V", measured_at
+        )
 
     local_hour = timezone.localtime(measured_at, LAGOS).hour
     if (
-        charge_raw == "no"
+        has_solar
+        and charge_raw == "no"
         and battery_pct is not None
         and battery_pct < 30
         and 10 <= local_hour < 16
@@ -189,20 +253,47 @@ def ingest(request):
     )
 
     # Check rdWater error strings & water depth validity
-    water_m = parse_float(data.get("water"))
+    water_raw = data.get("water")
+    water_m = parse_float(water_raw)
     radar_err = rd_raw if rd_raw.lower() in RADAR_ERRORS else ""
     max_m = (tank.diameter_mm / 1000.0) + 0.1
-    if radar_err or water_m is None or not isfinite(water_m) or water_m < -0.02 or water_m > max_m:
-        err_label = radar_err or "InvalidDepth"
+
+    err_label = ""
+    err_detail = ""
+    if radar_err:
+        err_label = radar_err
+        err_detail = f"rdWater={rd_raw}"
+    elif water_m is None:
+        err_label = "InvalidDepth"
+        err_detail = f"missing/non-numeric water={water_raw!r}"
+    elif water_m < -0.02:
+        err_label = "InvalidDepth"
+        err_detail = f"water={water_m:.3f}m < -0.02m"
+    elif water_m > max_m:
+        err_label = "InvalidDepth"
+        err_detail = f"water={water_m:.3f}m > max {max_m:.3f}m"
+
+    if err_label:
+        if air_gap_m is not None or sh_m is not None:
+            err_detail += f" (air={air_gap_m}, sh={sh_m})"
+        err_label = err_label[:50]
         tank.sensor_error = err_label
-        tank.save()
-        Reading.objects.create(fuel_height_mm=None, litres=None, status="invalid", **common)
-        alert_once(tank, "sensor_error", f"Sensor Error: {err_label}", measured_at)
-        return ok_resp(valid=False, sensor_error=err_label)
+        tank.save(update_fields=TANK_TELEMETRY_FIELDS)
+        Reading.objects.create(
+            fuel_height_mm=None, litres=None, status="invalid", **common
+        )
+        alert_once(
+            tank,
+            "sensor_error",
+            f"Sensor Error: {err_label} ({err_detail})",
+            measured_at,
+            match_prefix=f"Sensor Error: {err_label}",
+        )
+        return respond(valid=False, sensor_error=err_label, reason=err_detail)
 
     # Valid radar reading
     tank.sensor_error = ""
-    tank.save()
+    tank.save(update_fields=TANK_TELEMETRY_FIELDS)
 
     h_mm = max(0.0, min(water_m * 1000.0, tank.diameter_mm))
     cur = calibrated_litres(tank, h_mm)
@@ -210,12 +301,12 @@ def ingest(request):
     last_valid = tank.readings.filter(status="valid", litres__isnull=False).first()
     if last_valid is None:
         Reading.objects.create(fuel_height_mm=h_mm, litres=cur, status="valid", **common)
-        return ok_resp(litres=cur)
+        return respond(litres=cur)
 
     # Late/out-of-order reading: keep in DB, skip theft/refill comparison
     if measured_at < last_valid.recorded_at:
         Reading.objects.create(fuel_height_mm=h_mm, litres=cur, status="valid", **common)
-        return ok_resp(litres=cur, note="backdated")
+        return respond(litres=cur, note="backdated")
 
     pending = tank.readings.filter(
         status="pending",
@@ -231,7 +322,9 @@ def ingest(request):
         if diff_pend < -DROP_L and diff_now < -DROP_L:
             pending.status = "valid"
             pending.save(update_fields=["status"])
-            Reading.objects.create(fuel_height_mm=h_mm, litres=cur, status="valid", **common)
+            Reading.objects.create(
+                fuel_height_mm=h_mm, litres=cur, status="valid", **common
+            )
             lost = base - cur
             if not has_active_dispense(tank, measured_at, lost):
                 AlertEvent.objects.create(
@@ -242,13 +335,15 @@ def ingest(request):
                     message=f"Theft: Sudden drop {round(lost)} L",
                     created_at=measured_at,
                 )
-                return ok_resp(litres=cur, alert="drop")
-            return ok_resp(litres=cur, note="authorized_dispense")
+                return respond(litres=cur, alert="drop")
+            return respond(litres=cur, note="authorized_dispense")
 
         if diff_pend > REFILL_L and diff_now > REFILL_L:
             pending.status = "valid"
             pending.save(update_fields=["status"])
-            Reading.objects.create(fuel_height_mm=h_mm, litres=cur, status="valid", **common)
+            Reading.objects.create(
+                fuel_height_mm=h_mm, litres=cur, status="valid", **common
+            )
             gained = cur - base
             AlertEvent.objects.create(
                 tank=tank,
@@ -258,7 +353,7 @@ def ingest(request):
                 message=f"Refill +{round(gained)} L",
                 created_at=measured_at,
             )
-            return ok_resp(litres=cur, alert="refill")
+            return respond(litres=cur, alert="refill")
 
         # Pending reading did not hold -> mark it as spike and ignore
         pending.status = "spike"
@@ -266,10 +361,14 @@ def ingest(request):
         if (measured_at - last_valid.recorded_at) <= EVENT_WINDOW and (
             diff_now < -DROP_L or diff_now > REFILL_L
         ):
-            Reading.objects.create(fuel_height_mm=h_mm, litres=cur, status="pending", **common)
-            return ok_resp(litres=cur, status="pending_confirm", note="spike_ignored")
+            Reading.objects.create(
+                fuel_height_mm=h_mm, litres=cur, status="pending", **common
+            )
+            return respond(
+                litres=cur, status="pending_confirm", note="spike_ignored"
+            )
         Reading.objects.create(fuel_height_mm=h_mm, litres=cur, status="valid", **common)
-        return ok_resp(litres=cur, note="spike_ignored")
+        return respond(litres=cur, note="spike_ignored")
 
     # Clear stale unconfirmed pending reading if too old
     if pending:
@@ -279,8 +378,10 @@ def ingest(request):
     dt = measured_at - last_valid.recorded_at
     diff = cur - last_valid.litres
     if dt <= EVENT_WINDOW and (diff < -DROP_L or diff > REFILL_L):
-        Reading.objects.create(fuel_height_mm=h_mm, litres=cur, status="pending", **common)
-        return ok_resp(litres=cur, status="pending_confirm")
+        Reading.objects.create(
+            fuel_height_mm=h_mm, litres=cur, status="pending", **common
+        )
+        return respond(litres=cur, status="pending_confirm")
 
     Reading.objects.create(fuel_height_mm=h_mm, litres=cur, status="valid", **common)
-    return ok_resp(litres=cur)
+    return respond(litres=cur)
