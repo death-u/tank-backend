@@ -456,7 +456,7 @@ def build_docx(title, meta_lines, headers, rows):
 @api_view(["GET"])
 def export_data(request):
     if not is_staff_role(request.user):
-        return bad("forbidden", 403)
+        return bad("Your role does not have permission to export reports.", 403)
 
     g = request.GET
     kind = g.get("type", "").strip().lower()

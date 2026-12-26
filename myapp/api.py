@@ -1,14 +1,35 @@
 from datetime import datetime, time, timedelta
 from zoneinfo import ZoneInfo
-from django.contrib.auth.models import Group, User
+
+from django.contrib.auth import get_user_model
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import transaction
 from django.db.models import Avg, Count, Max, Min
 from django.db.models.functions import TruncDay, TruncHour
 from django.utils import timezone
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
-from .models import AlertEvent, FuelRequest, Reading, Tank
+
+from .models import (
+    AdminAuditLog,
+    AlertEvent,
+    FuelRequest,
+    Reading,
+    Tank,
+    UserProfile,
+    get_or_create_profile,
+)
+from .permissions import has_role, user_role
+
+User = get_user_model()
 
 LAGOS = ZoneInfo("Africa/Lagos")
+STAFF_ROLES = (
+    UserProfile.Role.OWNER,
+    UserProfile.Role.ADMIN,
+    UserProfile.Role.MANAGER,
+)
 PRESETS = {
     "1h": timedelta(hours=1),
     "6h": timedelta(hours=6),
@@ -35,14 +56,11 @@ MAX_POINTS = 2000
 
 # ---------- helpers ----------
 def role_of(user):
-    if user.is_superuser:
-        return "Admin"
-    g = user.groups.first()
-    return g.name if g else "User"
+    return user_role(user)
 
 
 def is_staff_role(user):
-    return role_of(user) in ("Admin", "Manager")
+    return has_role(user, *STAFF_ROLES)
 
 
 def parse_day(s):
@@ -120,7 +138,8 @@ def apply_dates(qs, g, field):
 
 
 def bad(msg, status=400):
-    return Response({"error": msg}, status=status)
+    # Send both "detail" and "error" so old and updated app builds both display it
+    return Response({"detail": msg, "error": msg}, status=status)
 
 
 # ---------- basic ----------
@@ -139,13 +158,22 @@ def tanks(request):
         last_any = t.readings.first()
         seen = t.last_seen_at or (last_any.recorded_at if last_any else None)
         offline_limit = timedelta(seconds=t.report_interval_s) + timedelta(minutes=10)
-        battery = str(t.last_battery_pct) if t.last_battery_pct is not None else (r.battery if r else None)
+        battery = (
+            str(t.last_battery_pct)
+            if t.last_battery_pct is not None
+            else (r.battery if r else None)
+        )
+        percent = (
+            round(r.litres / t.capacity_litres * 100, 1)
+            if (r and t.capacity_litres)
+            else None
+        )
         out.append({
             "id": t.id,
             "name": t.name,
             "capacity_litres": t.capacity_litres,
             "litres": round(r.litres) if r else None,
-            "percent": round(r.litres / t.capacity_litres * 100, 1) if r else None,
+            "percent": percent,
             "battery": battery,
             "battery_v": t.last_battery_v,
             "is_charging": t.is_charging,
@@ -169,7 +197,7 @@ def tanks(request):
 @api_view(["GET"])
 def history(request, tank_id):
     if not is_staff_role(request.user):
-        return bad("forbidden", 403)
+        return bad("Your role does not have permission to view fuel history.", 403)
     try:
         start, end = get_window(request)
         res = pick_resolution(request, start, end)
@@ -186,20 +214,22 @@ def history(request, tank_id):
         recorded_at__lt=end,
     )
     if res == "raw":
-        rows = downsample(list(qs.order_by("recorded_at", "id").values_list("recorded_at", "litres")))
+        rows = downsample(
+            list(qs.order_by("recorded_at", "id").values_list("recorded_at", "litres"))
+        )
         return Response([{"t": t, "litres": round(l)} for t, l in rows])
 
     trunc = TruncHour if res == "hourly" else TruncDay
     rows = downsample(list(
         qs.annotate(b=trunc("recorded_at", tzinfo=LAGOS))
-          .values("b")
-          .annotate(
-              avg_l=Avg("litres"),
-              mn=Min("litres"),
-              mx=Max("litres"),
-              last_ts=Max("recorded_at"),
-          )
-          .order_by("b")
+        .values("b")
+        .annotate(
+            avg_l=Avg("litres"),
+            mn=Min("litres"),
+            mx=Max("litres"),
+            last_ts=Max("recorded_at"),
+        )
+        .order_by("b")
     ))
     last_by_ts = {}
     if rows:
@@ -233,7 +263,7 @@ def history(request, tank_id):
 @api_view(["GET"])
 def summary(request, tank_id):
     if not is_staff_role(request.user):
-        return bad("forbidden", 403)
+        return bad("Your role does not have permission to view tank summaries.", 403)
     try:
         start, end = get_window(request)
     except ValueError as e:
@@ -268,7 +298,7 @@ def summary(request, tank_id):
 @api_view(["GET"])
 def alerts(request):
     if not is_staff_role(request.user):
-        return bad("forbidden", 403)
+        return bad("Your role does not have permission to view alerts.", 403)
     g = request.GET
     qs = AlertEvent.objects.select_related("tank")
     try:
@@ -352,41 +382,77 @@ def fuel_requests(request):
 @api_view(["POST"])
 def decide(request, req_id):
     if not is_staff_role(request.user):
-        return bad("forbidden", 403)
-    try:
-        r = FuelRequest.objects.get(id=req_id, status="pending")
-    except FuelRequest.DoesNotExist:
-        return bad("not found or already decided", 404)
+        return bad("Your role does not have permission to approve or reject fuel requests.", 403)
     action = request.data.get("action")
     if action not in ("approve", "reject"):
         return bad("action must be approve or reject")
-    r.status = "approved" if action == "approve" else "rejected"
-    r.decided_by = request.user
-    r.decided_at = timezone.now()
-    r.note = str(request.data.get("note", ""))[:200]
-    r.save()
+    with transaction.atomic():
+        try:
+            r = FuelRequest.objects.select_for_update().get(id=req_id, status="pending")
+        except FuelRequest.DoesNotExist:
+            return bad("not found or already decided", 404)
+        r.status = "approved" if action == "approve" else "rejected"
+        r.decided_by = request.user
+        r.decided_at = timezone.now()
+        r.note = str(request.data.get("note", ""))[:200]
+        r.save()
     return Response(req_json(r))
 
 
-# ---------- users ----------
+# ---------- legacy users endpoint (backed by UserProfile) ----------
 @api_view(["GET", "POST"])
 def users(request):
-    if role_of(request.user) != "Admin":
-        return bad("forbidden", 403)
+    if not has_role(request.user, UserProfile.Role.OWNER, UserProfile.Role.ADMIN):
+        return bad("Only owners or admins can manage users.", 403)
     if request.method == "POST":
         d = request.data
-        role = d.get("role", "User")
-        if role not in ("Admin", "Manager", "User"):
-            return bad("bad role")
-        if not d.get("username") or not d.get("password"):
+        raw_role = str(d.get("role", UserProfile.Role.VIEWER)).strip().lower()
+        role_map = {
+            "owner": UserProfile.Role.OWNER,
+            "admin": UserProfile.Role.ADMIN,
+            "manager": UserProfile.Role.MANAGER,
+            "viewer": UserProfile.Role.VIEWER,
+            "user": UserProfile.Role.VIEWER,
+        }
+        role = role_map.get(raw_role)
+        if not role:
+            return bad("role must be owner, admin, manager, or viewer")
+        if role == UserProfile.Role.OWNER and user_role(request.user) != UserProfile.Role.OWNER:
+            return bad("Only an owner can create another owner account.", 403)
+        username = str(d.get("username") or "").strip()
+        password = str(d.get("password") or "")
+        email = str(d.get("email") or "").strip().lower()
+        if not username or not password:
             return bad("username and password required")
-        if User.objects.filter(username=d["username"]).exists():
+        if User.objects.filter(username__iexact=username).exists():
             return bad("username taken")
-        u = User.objects.create_user(d["username"], d.get("email", ""), d["password"])
-        g, _ = Group.objects.get_or_create(name=role)
-        u.groups.add(g)
-        return Response({"id": u.id, "username": u.username, "role": role}, status=201)
+        try:
+            validate_password(password)
+        except DjangoValidationError as e:
+            return bad(" ".join(e.messages))
+        with transaction.atomic():
+            u = User.objects.create_user(username, email, password)
+            profile = get_or_create_profile(u)
+            profile.role = role
+            profile.must_change_password = True
+            profile.save(update_fields=["role", "must_change_password"])
+            AdminAuditLog.objects.create(
+                actor=request.user,
+                target_user=u,
+                action=AdminAuditLog.Action.CREATE,
+                metadata={"role": role, "via": "legacy_users_endpoint"},
+            )
+        return Response(
+            {"id": u.id, "username": u.username, "email": u.email, "role": role},
+            status=201,
+        )
     return Response([
-        {"id": u.id, "username": u.username, "email": u.email, "role": role_of(u)}
-        for u in User.objects.all()
+        {
+            "id": u.id,
+            "username": u.username,
+            "email": u.email,
+            "role": get_or_create_profile(u).role,
+            "is_active": u.is_active,
+        }
+        for u in User.objects.select_related("profile").order_by("username")
     ])
